@@ -1,0 +1,580 @@
+# =============================================================================
+#  Companion Shelly 2.5 -> ESPHome
+#  Matériel : LilyGO T-Display S3 (ESP32-S3, ST7789 170x320 en bus parallèle 8 bits)
+#  Fichiers à placer ensemble dans le dossier ESPHome :
+#     companion-shelly.yaml, companion_helpers.h, icones/*.png
+#  NON COMPILÉ / NON TESTÉ sur le matériel : voir les points à vérifier en fin de fichier.
+# =============================================================================
+
+substitutions:
+  name: companion-shelly
+  friendly_name: Companion Shelly
+
+  # --- Entités Home Assistant du HA des parents ---
+  e_pv: sensor.A_REMPLACER_ecu_current_power  # APsystems ECU (W). Plus réactif : pince 2 du Shelly EM
+  e_reseau: sensor.A_REMPLACER_shelly_em_canal_1_power  # pince 1 Shelly EM : EDF (W, >0 soutirage, <0 injection)
+  e_routage: sensor.A_REMPLACER_f1atb_puissance_radiateur  # puissance routée par F1atb vers le radiateur (W)
+  e_bat_power: sensor.batterie_powerx2       # puissance des 2 MS-A2 (W)
+  e_bat_soc1: sensor.A_REMPLACER_batterie1_soc
+  e_bat_soc2: sensor.A_REMPLACER_batterie2_soc
+  e_prev_1h: sensor.energy_next_hour  # Forecast.Solar : énergie estimée sur l'heure suivante (= puissance moyenne en W si en Wh)
+  e_prev_2h: sensor.A_REMPLACER_prevision_pv_2h  # facultatif : Forecast.Solar n'a pas de capteur à 2 h, laisser tel quel pour n'afficher que +1h
+  e_meteo: weather.A_REMPLACER                # entité weather (température/humidité en attributs)
+
+  # --- Valeurs de perso.h ---
+  latitude: "44.7273"      # pour lever/coucher du soleil (calcul local, remplace OpenWeather)
+  longitude: "5.038"
+  puissance: "2560"        # production PV max (W) : à adapter
+  radiateur: "1000"        # puissance du radiateur routé par F1atb (W) : à adapter
+  bat_pmax: "4600"         # puissance max des 2 batteries (W) : à adapter
+  prev_facteur: "1000"     # 1000 si energy_next_hour est en kWh (affichage par défaut), 1 s'il est en Wh
+  allume_de: "360"         # écran toujours allumé à partir de 6h00 (minutes depuis minuit)
+  allume_a: "1410"         # ... jusqu'à 23h30 ; en dehors, veille si PV = 0
+  bat_sign: "1"            # 1 si sensor.batterie_powerx2 est positif en charge, -1 s'il est positif en décharge
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  includes:
+    - companion_helpers.h
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${name}"
+    password: !secret ap_password
+
+captive_portal:
+
+time:
+  - platform: sntp
+    id: ntime
+    timezone: Europe/Paris
+    servers: [fr.pool.ntp.org, pool.ntp.org]
+
+sun:
+  id: sun_c
+  latitude: ${latitude}
+  longitude: ${longitude}
+
+# ------------------------------- Données HA ----------------------------------
+sensor:
+  - platform: homeassistant
+    id: s_pv
+    entity_id: ${e_pv}
+    internal: true
+  - platform: homeassistant
+    id: s_reseau
+    entity_id: ${e_reseau}
+    internal: true
+  - platform: homeassistant
+    id: s_routage
+    entity_id: ${e_routage}
+    internal: true
+  - platform: homeassistant
+    id: s_bat_power
+    entity_id: ${e_bat_power}
+    internal: true
+  - platform: homeassistant
+    id: s_soc1
+    entity_id: ${e_bat_soc1}
+    internal: true
+  - platform: homeassistant
+    id: s_soc2
+    entity_id: ${e_bat_soc2}
+    internal: true
+  - platform: homeassistant
+    id: s_prev1
+    entity_id: ${e_prev_1h}
+    internal: true
+    filters:
+      - multiply: ${prev_facteur}
+  - platform: homeassistant
+    id: s_prev2
+    entity_id: ${e_prev_2h}
+    internal: true
+    filters:
+      - multiply: ${prev_facteur}
+  - platform: homeassistant
+    id: s_temp_ext
+    entity_id: ${e_meteo}
+    attribute: temperature
+    internal: true
+  - platform: homeassistant
+    id: s_hum_ext
+    entity_id: ${e_meteo}
+    attribute: humidity
+    internal: true
+  - platform: wifi_signal
+    id: s_rssi
+    name: "WiFi signal"
+    update_interval: 15s
+    entity_category: diagnostic
+
+text_sensor:
+  - platform: homeassistant
+    id: t_meteo
+    entity_id: ${e_meteo}
+    internal: true
+  - platform: wifi_info
+    ip_address:
+      name: "IP"
+      entity_category: diagnostic
+
+# ------------------------------ Etat interne ---------------------------------
+globals:
+  - id: veille            # veille auto quand PV = 0 (double clic bouton GPIO14)
+    type: bool
+    initial_value: "true"
+  - id: aff_pv            # true = production PV, false = batteries
+    type: bool
+    initial_value: "true"
+  - id: dim_idx           # 1..5 (50..250 dans l'original), 2 = 100 = valeur de perso.h
+    type: int
+    restore_value: true
+    initial_value: "2"
+  - id: dim_up
+    type: bool
+    initial_value: "true"
+  - id: wake_until        # sortie temporaire de veille
+    type: uint32_t
+    initial_value: "0"
+  - id: popup_until
+    type: uint32_t
+    initial_value: "0"
+  - id: popup_kind        # 0 aucun, 1 luminosité, 2 texte
+    type: int
+    initial_value: "0"
+  - id: popup_msg
+    type: std::string
+    initial_value: '""'
+
+# ------------------------------- Rétroéclairage ------------------------------
+output:
+  - platform: ledc
+    id: bl_out
+    pin: GPIO38
+    frequency: 5000Hz
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: "Retroeclairage"
+    output: bl_out
+    restore_mode: ALWAYS_ON
+    default_transition_length: 0s
+
+# Veille auto (PV = 0) hors plage 6h00-23h30 + réglage luminosité
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          auto nz = [](float v) { return std::isnan(v) ? 0.0f : v; };
+          int pv = (int) roundf(nz(id(s_pv).state));
+          auto t = id(ntime).now();
+          int mn = t.hour * 60 + t.minute;
+          bool plage_allumee = t.is_valid() && mn >= ${allume_de} && mn < ${allume_a};
+          bool asleep = !plage_allumee && id(veille) && pv <= 0 && millis() > id(wake_until);
+          bool is_on = id(backlight).remote_values.is_on();
+          if (asleep) {
+            if (is_on) id(backlight).turn_off().set_transition_length(0).perform();
+          } else {
+            float target = 0.2f * id(dim_idx);
+            if (!is_on || fabsf(id(backlight).remote_values.get_brightness() - target) > 0.01f) {
+              id(backlight).turn_on().set_brightness(target).set_transition_length(0).perform();
+            }
+          }
+
+# --------------------------------- Boutons -----------------------------------
+# GPIO14 : clic = PV/batteries, double clic = veille on/off
+# GPIO0  : clic = luminosité
+# (comme l'original ; pour inverser selon l'orientation du boîtier, échanger les pins)
+binary_sensor:
+  - platform: gpio
+    id: bouton1
+    pin:
+      number: GPIO14
+      mode: INPUT_PULLUP
+      inverted: true
+    internal: true
+    on_multi_click:
+      - timing:
+          - ON for at most 1s
+          - OFF for at most 0.4s
+          - ON for at most 1s
+          - OFF for at least 0.2s
+        then:
+          - lambda: |-
+              id(veille) = !id(veille);
+              id(popup_kind) = 2;
+              id(popup_msg) = id(veille) ? "Veille : active" : "Veille inactive";
+              id(popup_until) = millis() + 2000;
+          - component.update: lcd
+      - timing:
+          - ON for at most 1s
+          - OFF for at least 0.5s
+        then:
+          - lambda: |-
+              auto nz = [](float v) { return std::isnan(v) ? 0.0f : v; };
+              int pv = (int) roundf(nz(id(s_pv).state));
+              if (id(veille) && pv <= 0) {
+                id(wake_until) = millis() + 10000;
+              } else {
+                id(aff_pv) = !id(aff_pv);
+              }
+          - component.update: lcd
+
+  - platform: gpio
+    id: bouton2
+    pin:
+      number: GPIO0
+      mode: INPUT_PULLUP
+      inverted: true
+      ignore_strapping_warning: true
+    internal: true
+    on_click:
+      min_length: 20ms
+      max_length: 1s
+      then:
+        - lambda: |-
+            auto nz = [](float v) { return std::isnan(v) ? 0.0f : v; };
+            int pv = (int) roundf(nz(id(s_pv).state));
+            if (id(veille) && pv <= 0) {
+              id(wake_until) = millis() + 10000;
+            } else {
+              if (id(dim_up)) {
+                id(dim_idx)++;
+                if (id(dim_idx) >= 5) { id(dim_idx) = 5; id(dim_up) = false; }
+              } else {
+                id(dim_idx)--;
+                if (id(dim_idx) <= 1) { id(dim_idx) = 1; id(dim_up) = true; }
+              }
+              id(popup_kind) = 1;
+              id(popup_until) = millis() + 3000;
+            }
+        - component.update: lcd
+
+# --------------------------------- Polices -----------------------------------
+font:
+  - file: "gfonts://Roboto@500"
+    id: f_s
+    size: 14
+  - file: "gfonts://Roboto@500"
+    id: f_m
+    size: 22
+  - file: "gfonts://Orbitron@400"
+    id: f_big
+    size: 24
+    glyphs: "0123456789 -.wWj"
+
+# --------------------------------- Images ------------------------------------
+image:
+  - platform: file
+    file: icones/few_clouds.png
+    id: w_few_clouds
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/wind.png
+    id: w_wind
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/unknown.png
+    id: w_unknown
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/thunderstorm.png
+    id: w_thunderstorm
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/snow.png
+    id: w_snow
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/sleet.png
+    id: w_sleet
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/rain.png
+    id: w_rain
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/partly_cloudy_night.png
+    id: w_partly_cloudy_night
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/partly_cloudy_day.png
+    id: w_partly_cloudy_day
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/lightRain.png
+    id: w_lightRain
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/hail.png
+    id: w_hail
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/fog.png
+    id: w_fog
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/drizzle.png
+    id: w_drizzle
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/cloudy.png
+    id: w_cloudy
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/clear_night.png
+    id: w_clear_night
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/clear_day.png
+    id: w_clear_day
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/splash.png
+    id: w_splash
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/Button_Icon_Red.png
+    id: v_red
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/Button_Icon_Yellow.png
+    id: v_yellow
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: icones/Button_Icon_GreenForest.png
+    id: v_green
+    type: RGB565
+    transparency: alpha_channel
+# --------------------------------- Ecran -------------------------------------
+spi:
+  - id: octal_spi
+    type: octal
+    clk_pin: GPIO8
+    data_pins:
+      - GPIO39
+      - GPIO40
+      - GPIO41
+      - GPIO42
+      - number: GPIO45
+        ignore_strapping_warning: true
+      - number: GPIO46
+        ignore_strapping_warning: true
+      - GPIO47
+      - GPIO48
+
+display:
+  - platform: mipi_spi
+    id: lcd
+    model: t-display-s3
+    rotation: 270        # si l'image est à l'envers (USB de l'autre côté) : 90
+    update_interval: 1s
+    pages:
+      - id: page_main
+        lambda: |-
+          using namespace companion;
+          auto nz = [](float v) { return std::isnan(v) ? 0.0f : v; };
+          int pv  = (int) roundf(nz(id(s_pv).state));
+          int co  = (int) roundf(nz(id(s_reseau).state));
+          int cu  = (int) roundf(nz(id(s_routage).state));   // routage F1atb -> radiateur
+          int bat = (int) roundf(nz(id(s_bat_power).state) * ${bat_sign});   // >0 = charge
+          float s1 = id(s_soc1).state, s2 = id(s_soc2).state;
+          float soc = NAN;
+          if (!std::isnan(s1) && !std::isnan(s2)) soc = (s1 + s2) / 2.0f;
+          else if (!std::isnan(s1)) soc = s1;
+          else if (!std::isnan(s2)) soc = s2;
+          auto t = id(ntime).now();
+
+          Color bg = C_BLACK, fg = C_WHITE;
+          it.fill(bg);
+
+          // Panneaux principaux
+          rr(it, 0, 0, 226, 55, fg);
+          rr(it, 0, 57, 226, 55, fg);
+          it.printf(113, 68, id(f_s), fg, TextAlign::CENTER, "ROUTAGE RADIATEUR");
+          rr(it, 0, 114, 226, 55, fg);
+          it.printf(115, 126, id(f_s), fg, TextAlign::CENTER, "%s", co >= 0 ? " CONSOMMATION RESEAU " : " EXPORTATION RESEAU ");
+
+          // Panneaux de droite : heure, date
+          rr(it, 234, 0, 86, 31, fg);
+          rr(it, 234, 33, 86, 20, fg);
+          static const char *MOIS[] = {"", "Jan", "Fev", "Mars", "Avril", "Mai", "Juin", "Juill", "Aout", "Sept", "Oct", "Nov", "Dec"};
+          if (t.is_valid()) {
+            it.printf(277, 17, id(f_m), fg, TextAlign::CENTER, "%02d:%02d", t.hour, t.minute);
+            it.printf(277, 43, id(f_s), fg, TextAlign::CENTER, "%d %s", t.day_of_month, MOIS[t.month]);
+          } else {
+            it.printf(277, 17, id(f_m), fg, TextAlign::CENTER, "--:--");
+          }
+
+          // Icône météo (condition de l'entité weather HA -> icône d'origine)
+          std::string c = id(t_meteo).state;
+          bool night = id(sun_c).elevation() < -0.833;
+          esphome::image::Image *ico = id(w_unknown);
+          if (c == "sunny") ico = id(w_clear_day);
+          else if (c == "clear-night") ico = id(w_clear_night);
+          else if (c == "partlycloudy") ico = night ? id(w_partly_cloudy_night) : id(w_partly_cloudy_day);
+          else if (c == "cloudy") ico = id(w_cloudy);
+          else if (c == "fog") ico = id(w_fog);
+          else if (c == "rainy") ico = id(w_lightRain);
+          else if (c == "pouring") ico = id(w_rain);
+          else if (c == "lightning" || c == "lightning-rainy") ico = id(w_thunderstorm);
+          else if (c == "snowy") ico = id(w_snow);
+          else if (c == "snowy-rainy") ico = id(w_sleet);
+          else if (c == "hail") ico = id(w_hail);
+          else if (c == "windy" || c == "windy-variant") ico = id(w_wind);
+          if (t.is_valid() && t.month == 4 && t.day_of_month == 1) ico = id(w_splash);  // poisson d'avril
+          it.image(270, 120, ico);
+
+          // Température et humidité extérieures
+          float te = id(s_temp_ext).state;
+          float he = id(s_hum_ext).state;
+          if (!std::isnan(te)) {
+            it.printf(256, 160, id(f_s), fg, TextAlign::CENTER_RIGHT, "%.0f", te);
+            it.circle(260, 154, 2, fg);
+            if (te <= 3) it.printf(235, 168, id(f_m), C_CYAN, TextAlign::CENTER, "*");
+          }
+          if (!std::isnan(he)) {
+            it.printf(256, 140, id(f_s), fg, TextAlign::CENTER_RIGHT, "%.0f", he);
+            it.printf(258, 140, id(f_s), fg, TextAlign::CENTER_LEFT, "%%");
+          }
+
+          // Niveau des batteries (moyenne des 2 MS-A2)
+          if (!std::isnan(soc)) {
+            Color cc = soc < 15 ? C_RED : soc < 35 ? C_ORANGE : C_GREEN;
+            it.filled_circle(25, 84, 22, cc);
+            it.filled_circle(25, 84, 19, bg);
+            it.printf(25, 84, id(f_s), fg, TextAlign::CENTER, "%.0f%%", soc);
+          }
+
+          // Valeur principale : PV ou batteries
+          if (id(aff_pv)) {
+            float p1 = id(s_prev1).state, p2 = id(s_prev2).state;
+            if (pv <= 0) {
+              // Pas de production : lever / coucher du soleil autour du titre, valeur dessous
+              auto sr = id(sun_c).sunrise(-0.833);
+              auto ss = id(sun_c).sunset(-0.833);
+              std::string l = sr.has_value() ? sr->strftime("%H:%M") : "--:--";
+              std::string s = ss.has_value() ? ss->strftime("%H:%M") : "--:--";
+              it.printf(100, 10, id(f_s), fg, TextAlign::CENTER, "%s   PROD PV   %s", l.c_str(), s.c_str());
+            } else if (!std::isnan(p1) && !std::isnan(p2))
+              it.printf(105, 10, id(f_s), fg, TextAlign::CENTER, "PV  +1h %.0f w  +2h %.0f w", p1, p2);
+            else if (!std::isnan(p1))
+              it.printf(105, 10, id(f_s), fg, TextAlign::CENTER, "PRODUCTION PV  +1h %.0f w", p1);
+            else
+              it.printf(113, 10, id(f_s), fg, TextAlign::CENTER, "PRODUCTION PV");
+            it.printf(113, 35, id(f_big), fg, TextAlign::CENTER, "%s w", milliers(pv).c_str());
+          } else {
+            it.printf(113, 10, id(f_s), fg, TextAlign::CENTER, "%s", bat >= 0 ? "CHARGE BATTERIES" : "DECHARGE BATTERIES");
+            it.printf(113, 35, id(f_big), fg, TextAlign::CENTER, "%s w", milliers(std::abs(bat)).c_str());
+          }
+          it.printf(113, 92, id(f_big), fg, TextAlign::CENTER, "%s w", milliers(cu).c_str());
+          it.printf(113, 150, id(f_big), fg, TextAlign::CENTER, "%s w", milliers(co).c_str());
+
+          // Voyant assistant de consommation (mêmes règles que l'original, la dernière vraie l'emporte)
+          esphome::image::Image *voy = id(v_red);
+          if (pv <= 0 || co > 500) voy = id(v_red);
+          if (co < 200 && pv > 0) voy = id(v_yellow);
+          if (cu > 500 && pv > 0) voy = id(v_yellow);
+          if (cu > 1000 && pv > 0) voy = id(v_green);
+          if (co < 0) voy = id(v_green);
+          it.image(230, 60, voy);
+
+          // Signal WiFi (4 barres)
+          float rssi = id(s_rssi).state;
+          int nb = 4; Color wc = C_GREEN;
+          if (std::isnan(rssi) || rssi <= -95) { nb = 1; wc = C_RED; }
+          else if (rssi <= -85) { nb = 2; wc = C_ORANGE; }
+          else if (rssi <= -80) { nb = 3; wc = C_GOLD; }
+          else if (rssi <= -75) { nb = 3; wc = C_GREEN; }
+          for (int i = 0; i < 4; i++) {
+            int h = 6 + i * 6;
+            it.filled_rectangle(293 + i * 7, 87 - h, 5, h, i < nb ? wc : C_DGREY);
+          }
+
+          // Bargraphs : PV ou batteries (haut), routage radiateur (milieu), réseau (bas)
+          if (id(aff_pv)) {
+            int pmax = ${puissance} * 9 / 10;
+            Bars b = calc_bars((float) pv, pmax / 9);
+            Color col = b.n > 6 ? C_GREEN : b.n > 3 ? C_YELLOW : b.n > 1 ? C_ORANGE : C_RED;
+            draw_bars(it, 200, 46, pv > 0 ? b : Bars{0, false}, col);
+          } else {
+            int babs = std::abs(bat);
+            Bars b = calc_bars((float) babs, ${bat_pmax} / 9);
+            Color col = bat >= 0 ? C_GREEN : C_ORANGE;
+            draw_bars(it, 200, 46, babs > 0 ? b : Bars{0, false}, col);
+          }
+          {
+            Bars b = calc_bars((float) cu, ${radiateur} / 9);
+            Color col = C_RED;
+            if (pv > 0) col = b.n > 5 ? C_GREEN : b.n > 3 ? C_YELLOW : b.n > 1 ? C_ORANGE : C_RED;
+            draw_bars(it, 200, 102, b, col);
+          }
+          if (co > 0) {
+            Bars b = calc_bars((float) co, 4000 / 9);
+            Color col = b.n > 6 ? C_RED : b.n > 4 ? C_ORANGE : b.n > 2 ? C_YELLOW : C_GREEN;
+            draw_bars(it, 200, 158, b, col);
+          } else {
+            // Injection : échelle = production courante (25 %, 50 %, 90 %...)
+            Bars b = calc_bars((float) (-co), pv / 9);
+            Color col = b.n > 6 ? C_GREEN : b.n > 4 ? C_YELLOW : b.n > 2 ? C_ORANGE : C_RED;
+            draw_bars(it, 200, 158, b, col);
+          }
+
+          // Fenêtre en surimpression (luminosité / veille)
+          if (id(popup_kind) != 0) {
+            if (millis() > id(popup_until)) {
+              id(popup_kind) = 0;
+            } else if (id(popup_kind) == 1) {
+              it.filled_rectangle(60, 40, 200, 90, C_DGREY);
+              it.printf(160, 55, id(f_s), C_WHITE, TextAlign::CENTER, "Luminosite %d%%", id(dim_idx) * 20);
+              for (int i = 0; i < 5; i++)
+                it.filled_rectangle(85 + i * 30, 75, 25, 35, i < id(dim_idx) ? C_GOLD : C_DARK);
+            } else {
+              it.filled_rectangle(60, 55, 200, 60, C_DGREY);
+              it.printf(160, 85, id(f_m), C_WHITE, TextAlign::CENTER, "%s", id(popup_msg).c_str());
+            }
+          }
